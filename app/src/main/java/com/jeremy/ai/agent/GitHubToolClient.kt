@@ -14,6 +14,9 @@ import java.util.Base64
 object GitHubTokenStore {
     private const val PREFS_NAME = "github_agent_prefs"
     private const val KEY_TOKEN = "github_token"
+    private const val KEY_WATCHED_REPOS = "watched_github_repos"
+    private const val KEY_ALERT_CHAT_ID = "github_alert_chat_id"
+    private const val KEY_ALERT_BOT_TOKEN = "github_alert_bot_token"
     private const val KEY_LAST_FAILED_RUN_PREFIX = "last_failed_run_"
 
     @Volatile
@@ -47,6 +50,32 @@ object GitHubTokenStore {
     }
 
     fun hasToken(): Boolean = resolveToken().isNotEmpty()
+
+    fun setWatchedRepos(context: Context, repos: List<String>) {
+        val cleaned = repos.map { it.trim() }.filter { it.contains("/") }.distinct()
+        prefs(context).edit { putString(KEY_WATCHED_REPOS, cleaned.joinToString(",")) }
+    }
+
+    fun getWatchedRepos(context: Context): List<String> {
+        return prefs(context).getString(KEY_WATCHED_REPOS, "")
+            .orEmpty()
+            .split(",")
+            .map { it.trim() }
+            .filter { it.contains("/") }
+    }
+
+    fun saveAlertTarget(context: Context, chatId: Long, botToken: String) {
+        prefs(context).edit {
+            if (chatId != 0L) putLong(KEY_ALERT_CHAT_ID, chatId)
+            if (botToken.isNotBlank()) putString(KEY_ALERT_BOT_TOKEN, botToken.trim())
+        }
+    }
+
+    fun getAlertChatId(context: Context): Long = prefs(context).getLong(KEY_ALERT_CHAT_ID, 0L)
+
+    fun getAlertBotToken(context: Context): String =
+        prefs(context).getString(KEY_ALERT_BOT_TOKEN, "").orEmpty().trim()
+            .ifBlank { runCatching { BuildConfig.TELEGRAM_BOT_TOKEN }.getOrDefault("") }
 
     fun getLastAlertedFailedRunId(context: Context, owner: String, repo: String): Long {
         val key = "$KEY_LAST_FAILED_RUN_PREFIX${owner.trim()}_${repo.trim()}"
