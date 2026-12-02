@@ -1,8 +1,10 @@
 package com.jeremy.ai.agent
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.os.Build
@@ -50,6 +52,7 @@ class TelegramBridgeService : Service() {
         private const val NOTIF_ID = 1337
         private const val MAX_TELEGRAM_CHARS = 3900
         private const val LONG_POLL_TIMEOUT_SEC = 30
+        private const val GH_POLL_REQUEST_CODE = 9401
         private val RETRYABLE_STATUS_CODES = setOf(502, 503, 504)
     }
 
@@ -320,10 +323,22 @@ class TelegramBridgeService : Service() {
         val chatId = chatIdLong.toString()
         val trimmed = rawText.trim()
         ChatSessionManager.lastActiveTelegramChatId = chatIdLong
+        TelegramChatContext.activeChatId = chatIdLong
+        if (botToken.isNotBlank()) {
+            TelegramChatContext.botToken = botToken
+            GitHubTokenStore.saveAlertTarget(applicationContext, chatIdLong, botToken)
+        }
 
         if (PairingPromptManager.submitPairing(chatId, trimmed)) {
             serviceScope.launch {
                 sendTelegramResponse(chatId, "Pairing code/port received. Running `adb pair` and retrying...", botToken)
+            }
+            return
+        }
+
+        if (trimmed.equals("/ghwatch", ignoreCase = true) || trimmed.startsWith("/ghwatch ", ignoreCase = true)) {
+            serviceScope.launch {
+                handleGhWatchCommand(chatIdLong, trimmed, botToken)
             }
             return
         }
@@ -456,6 +471,99 @@ class TelegramBridgeService : Service() {
         }
 
         processRemoteCommand(chatId, rawText, botToken, messageId)
+    }
+
+    private suspend fun handleGhWatchCommand(chatIdLong: Long, commandText: String, botToken: String) {
+        val chatId = chatIdLong.toString()
+        val appCtx = applicationContext
+        val parts = commandText.trim().split(Regex("\\s+"), limit = 3)
+        val sub = parts.getOrNull(1)?.lowercase().orEmpty()
+        val arg = parts.getOrNull(2)?.trim().orEmpty()
+
+        val reply = when (sub) {
+            "add" -> {
+                if (!arg.contains("/")) {
+                    "Usage: `/ghwatch add owner/repo`"
+                } else {
+                    val updated = (GitHubTokenStore.getWatchedRepos(appCtx) + arg).distinct()
+                    GitHubTokenStore.setWatchedRepos(appCtx, updated)
+                    AlarmReceiver.scheduleGitHubPoll(
+                        context = appCtx,
+                        chatId = chatIdLong,
+                        botToken = botToken
+                    )
+                    "Watching `$arg` and started GitHub Actions polling in this chat."
+                }
+            }
+            "remove", "rm", "del" -> {
+                if (arg.isBlank()) {
+                    "Usage: `/ghwatch remove owner/repo`"
+                } else {
+                    val updated = GitHubTokenStore.getWatchedRepos(appCtx)
+                        .filterNot { it.equals(arg, ignoreCase = true) }
+                    GitHubTokenStore.setWatchedRepos(appCtx, updated)
+                    "Removed `$arg` from watched repositories."
+                }
+            }
+            "list", "" -> {
+                val repos = GitHubTokenStore.getWatchedRepos(appCtx)
+                val tokenState = if (GitHubTokenStore.hasToken()) "configured" else "missing"
+                val listText = if (repos.isEmpty()) "(none)" else repos.joinToString("\n") { "• `$it`" }
+                "GitHub token: *$tokenState*\nWatched repos:\n$listText"
+            }
+            "now", "check" -> {
+                val repos = GitHubTokenStore.getWatchedRepos(appCtx)
+                if (repos.isEmpty()) {
+                    "No watched repos configured. Use `/ghwatch add owner/repo` first."
+                } else {
+                    val client = GitHubToolClient(appCtx)
+                    val alerts = mutableListOf<String>()
+                    for (spec in repos) {
+                        val split = spec.split("/", limit = 2)
+                        if (split.size == 2) {
+                            val alert = client.getLatestNewFailedRun(split[0], split[1])
+                            if (!alert.isNullOrBlank()) {
+                                alerts.add(alert)
+                            }
+                        }
+                    }
+                    if (alerts.isEmpty()) {
+                        "Checked ${repos.size} watched repo(s); no new failed runs."
+                    } else {
+                        alerts.joinToString("\n\n")
+                    }
+                }
+            }
+            "stop" -> {
+                cancelGitHubPollAlarm(appCtx)
+                "Stopped GitHub Actions polling alarm."
+            }
+            else -> {
+                "Commands:\n" +
+                    "• `/ghwatch add owner/repo`\n" +
+                    "• `/ghwatch remove owner/repo`\n" +
+                    "• `/ghwatch list`\n" +
+                    "• `/ghwatch now`\n" +
+                    "• `/ghwatch stop`"
+            }
+        }
+
+        sendTelegramResponse(chatId, reply, botToken)
+    }
+
+    private fun cancelGitHubPollAlarm(context: Context) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val intent = Intent(context, AlarmReceiver::class.java).apply {
+            action = AlarmReceiver.ACTION_POLL_GITHUB
+        }
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            GH_POLL_REQUEST_CODE,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        alarmManager.cancel(pendingIntent)
+        pendingIntent.cancel()
     }
 
     private fun processRemoteCommand(chatId: String, prompt: String, botToken: String, messageId: Long) {
