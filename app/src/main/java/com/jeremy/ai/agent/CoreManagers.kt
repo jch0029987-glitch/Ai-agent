@@ -7,19 +7,14 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
-import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.Data
+import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.GlobalScope
-import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import java.io.File
-import java.util.Collections
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -76,7 +71,7 @@ object ShellSessionManager {
             val callbackIntent = Intent(context, TermuxResultReceiver::class.java).apply {
                 putExtra("execution_id", executionId)
             }
-            
+
             val pendingIntent = PendingIntent.getBroadcast(
                 context,
                 executionId,
@@ -98,7 +93,7 @@ object ShellSessionManager {
 
             return try {
                 future.get(5, TimeUnit.SECONDS) ?: "Command executed with no output."
-            } catch (e: java.util.concurrent.TimeoutException) {
+            } catch (_: java.util.concurrent.TimeoutException) {
                 "Error: Termux execution timed out waiting for callback."
             } finally {
                 pendingResults.remove(executionId)
@@ -121,8 +116,8 @@ object ShellSessionManager {
             ?: bundle?.getString("com.termux.plugin.result.bundle.stdout")
             ?: intent.getStringExtra("stdout")
             ?: intent.getStringExtra("com.termux.RUN_COMMAND_STDOUT")
-            ?: allExtras.entries.firstOrNull { 
-                it.key.contains("stdout", true) || it.key.contains("output", true) 
+            ?: allExtras.entries.firstOrNull {
+                it.key.contains("stdout", true) || it.key.contains("output", true)
             }?.value?.toString()
             ?: allExtras.entries.firstOrNull { it.value is String && (it.value as String).length > 5 }?.value?.toString()
             ?: "Command completed successfully."
@@ -134,8 +129,8 @@ object ShellSessionManager {
 class TermuxResultReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val executionId = intent.getIntExtra("execution_id", -1)
-        val bundle = intent.getBundleExtra("com.termux.plugin.result.bundle") 
-            ?: intent.getBundleExtra("result") 
+        val bundle = intent.getBundleExtra("com.termux.plugin.result.bundle")
+            ?: intent.getBundleExtra("result")
             ?: intent.extras
         ShellSessionManager.handleResult(executionId, intent, bundle)
     }
@@ -148,10 +143,15 @@ private fun <T> executeTelegramRequest(block: () -> T?): T? {
     var maxRetries = 3
     var delayMs = 1000L
     while (maxRetries > 0) {
-        try { return block() } catch (e: Exception) {
+        try {
+            return block()
+        } catch (_: Exception) {
             maxRetries--
             if (maxRetries == 0) break
-            try { Thread.sleep(delayMs) } catch (_: Exception) {}
+            try {
+                Thread.sleep(delayMs)
+            } catch (_: Exception) {
+            }
             delayMs *= 2
         }
     }
@@ -164,7 +164,8 @@ internal fun sendTelegramMessage(botToken: String, chatId: Long, text: String): 
     conn.requestMethod = "POST"
     conn.setRequestProperty("Content-Type", "application/json")
     conn.doOutput = true
-    val payload = "{\"chat_id\": $chatId, \"text\": \"${text.replace("\"", "\\\"").replace("\n", "\\n")}\", \"parse_mode\": \"Markdown\"}"
+    val safeText = text.take(3900).replace("\"", "\\\"").replace("\n", "\\n")
+    val payload = "{\"chat_id\": $chatId, \"text\": \"$safeText\", \"parse_mode\": \"Markdown\"}"
     conn.outputStream.write(payload.toByteArray())
     if (conn.responseCode == 200) {
         val responseStr = conn.inputStream.bufferedReader().use { it.readText() }
@@ -178,7 +179,8 @@ internal fun editTelegramMessage(botToken: String, chatId: Long, messageId: Long
     conn.requestMethod = "POST"
     conn.setRequestProperty("Content-Type", "application/json")
     conn.doOutput = true
-    val payload = "{\"chat_id\": $chatId, \"message_id\": $messageId, \"text\": \"${newText.replace("\"", "\\\"").replace("\n", "\\n")}\", \"parse_mode\": \"Markdown\"}"
+    val safeText = newText.take(3900).replace("\"", "\\\"").replace("\n", "\\n")
+    val payload = "{\"chat_id\": $chatId, \"message_id\": $messageId, \"text\": \"$safeText\", \"parse_mode\": \"Markdown\"}"
     conn.outputStream.write(payload.toByteArray())
     if (conn.responseCode == 429) throw java.io.IOException("Rate limited")
     conn.responseCode
@@ -193,16 +195,27 @@ class AgentWorkRequest(
 ) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
-        val prompt = inputData.getString("prompt") ?: return Result.failure()
+        val mode = inputData.getString("mode").orEmpty()
         val chatId = inputData.getLong("chat_id", 0L)
-        val botToken = inputData.getString("bot_token") ?: BuildConfig.TELEGRAM_BOT_TOKEN
+        val botToken = inputData.getString("bot_token")
+            .orEmpty()
+            .ifBlank { runCatching<String> { BuildConfig.TELEGRAM_BOT_TOKEN }.getOrDefault("") }
 
         if (chatId == 0L || botToken.isBlank()) {
             return Result.failure()
         }
 
+        if (mode == "poll_github_actions") {
+            return pollGitHubActions(botToken, chatId)
+        }
+
+        val prompt = inputData.getString("prompt")?.trim().orEmpty()
+        if (prompt.isEmpty() || prompt == "init_probe") {
+            return Result.failure()
+        }
+
         return try {
-            val statusMsgId = sendTelegramMessage(botToken, chatId, "⏰ *Task Triggered:*\n`${prompt}`")
+            val statusMsgId = sendTelegramMessage(botToken, chatId, "⏰ *Task Triggered:*\n`$prompt`")
             val response = AgentBridge.processPromptWithTelegramUpdates(
                 prompt = prompt,
                 botToken = botToken,
@@ -220,6 +233,26 @@ class AgentWorkRequest(
             Result.retry()
         }
     }
+
+    private suspend fun pollGitHubActions(botToken: String, chatId: Long): Result {
+        return try {
+            val repos = GitHubTokenStore.getWatchedRepos(applicationContext)
+            if (repos.isEmpty()) return Result.success()
+
+            val client = GitHubToolClient(applicationContext)
+            for (repoSpec in repos) {
+                val parts = repoSpec.split("/", limit = 2)
+                if (parts.size != 2) continue
+                val alert = client.getLatestNewFailedRun(parts[0], parts[1])
+                if (!alert.isNullOrBlank()) {
+                    sendTelegramMessage(botToken, chatId, alert)
+                }
+            }
+            Result.success()
+        } catch (_: Exception) {
+            Result.retry()
+        }
+    }
 }
 
 // ==========================================
@@ -234,12 +267,92 @@ data class ScheduledTask(
 )
 
 class AlarmReceiver : BroadcastReceiver() {
+
+    companion object {
+        const val ACTION_POLL_GITHUB = "com.jeremy.ai.agent.ACTION_POLL_GITHUB"
+        private const val POLL_REQUEST_CODE = 9401
+        private const val DEFAULT_POLL_INTERVAL_MS = 5 * 60 * 1000L
+
+        fun scheduleGitHubPoll(
+            context: Context,
+            intervalMillis: Long = DEFAULT_POLL_INTERVAL_MS,
+            chatId: Long? = null,
+            botToken: String? = null
+        ) {
+            val resolvedChatId = chatId?.takeIf { it != 0L }
+                ?: GitHubTokenStore.getAlertChatId(context).takeIf { it != 0L }
+                ?: TelegramChatContext.activeChatId
+                ?: 0L
+
+            val resolvedToken = botToken?.takeIf { it.isNotBlank() }
+                ?: GitHubTokenStore.getAlertBotToken(context).takeIf { it.isNotBlank() }
+                ?: TelegramChatContext.botToken.takeIf { it.isNotBlank() }
+                ?: runCatching<String> { BuildConfig.TELEGRAM_BOT_TOKEN }.getOrDefault("")
+
+            if (resolvedChatId != 0L || resolvedToken.isNotBlank()) {
+                GitHubTokenStore.saveAlertTarget(context, resolvedChatId, resolvedToken)
+            }
+
+            val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val intent = Intent(context, AlarmReceiver::class.java).apply {
+                action = ACTION_POLL_GITHUB
+                putExtra("interval_ms", intervalMillis)
+                putExtra("chat_id", resolvedChatId)
+                putExtra("bot_token", resolvedToken)
+            }
+
+            val pendingIntent = PendingIntent.getBroadcast(
+                context,
+                POLL_REQUEST_CODE,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val triggerAtMillis = System.currentTimeMillis() + intervalMillis
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !alarmManager.canScheduleExactAlarms()) {
+                    alarmManager.set(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
+                } else {
+                    alarmManager.setExactAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP,
+                        triggerAtMillis,
+                        pendingIntent
+                    )
+                }
+            } catch (_: SecurityException) {
+                alarmManager.set(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
+            }
+        }
+    }
+
     override fun onReceive(context: Context, intent: Intent) {
         val chatId = intent.getLongExtra("chat_id", 0L)
-        val prompt = intent.getStringExtra("prompt") ?: return
-        val botToken = intent.getStringExtra("bot_token") ?: BuildConfig.TELEGRAM_BOT_TOKEN
+        val botToken = intent.getStringExtra("bot_token")
+            .orEmpty()
+            .ifBlank { runCatching<String> { BuildConfig.TELEGRAM_BOT_TOKEN }.getOrDefault("") }
 
-        // Enqueue background work via WorkManager for reliable execution outside Doze mode limits
+        if (intent.action == ACTION_POLL_GITHUB) {
+            val intervalMs = intent.getLongExtra("interval_ms", DEFAULT_POLL_INTERVAL_MS)
+            scheduleGitHubPoll(context, intervalMs, chatId, botToken)
+
+            val pollData = Data.Builder()
+                .putString("mode", "poll_github_actions")
+                .putLong("chat_id", chatId)
+                .putString("bot_token", botToken)
+                .build()
+
+            val pollWork = OneTimeWorkRequestBuilder<AgentWorkRequest>()
+                .setInputData(pollData)
+                .build()
+
+            WorkManager.getInstance(context)
+                .enqueueUniqueWork("github_actions_poll_tick", ExistingWorkPolicy.REPLACE, pollWork)
+            return
+        }
+
+        val prompt = intent.getStringExtra("prompt")?.trim().orEmpty()
+        if (prompt.isEmpty() || prompt == "init_probe") return
+
         val inputData = Data.Builder()
             .putString("prompt", prompt)
             .putLong("chat_id", chatId)
