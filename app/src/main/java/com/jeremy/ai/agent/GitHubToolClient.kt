@@ -46,7 +46,7 @@ object GitHubTokenStore {
     fun resolveToken(): String {
         val memoryToken = cachedToken.orEmpty().trim()
         if (memoryToken.isNotEmpty()) return memoryToken
-        return runCatching { BuildConfig.GITHUB_TOKEN }.getOrDefault("").trim()
+        return ""
     }
 
     fun hasToken(): Boolean = resolveToken().isNotEmpty()
@@ -75,7 +75,7 @@ object GitHubTokenStore {
 
     fun getAlertBotToken(context: Context): String =
         prefs(context).getString(KEY_ALERT_BOT_TOKEN, "").orEmpty().trim()
-            .ifBlank { runCatching { BuildConfig.TELEGRAM_BOT_TOKEN }.getOrDefault("") }
+            .ifBlank { runCatching<String> { BuildConfig.TELEGRAM_BOT_TOKEN }.getOrDefault("") }
 
     fun getLastAlertedFailedRunId(context: Context, owner: String, repo: String): Long {
         val key = "$KEY_LAST_FAILED_RUN_PREFIX${owner.trim()}_${repo.trim()}"
@@ -236,9 +236,9 @@ class GitHubToolClient(
         conn.disconnect()
 
         if (code in 200..299) {
-            val commitSha = runCatching {
-                JSONObject(body).optJSONObject("commit")?.optString("sha")?.take(7)
-            }.getOrNull().orEmpty()
+            val commitSha = runCatching<String> {
+                JSONObject(body).optJSONObject("commit")?.optString("sha")?.take(7).orEmpty()
+            }.getOrDefault("")
             "Successfully updated `$cleanPath` on `$cleanOwner/$cleanRepo` ($cleanBranch) [commit $commitSha]."
         } else {
             "Error updating workflow (HTTP $code): $body"
