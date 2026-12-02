@@ -66,6 +66,9 @@ class AgentToolRouter(
                 "cron", "cron_job" -> "add_cron_job"
                 "scan", "network", "lan_scan" -> "network_scan"
                 "ping", "services", "health_check" -> "service_ping"
+                "failed_runs", "gh_failed_runs" -> "github_failed_runs"
+                "rerun_failed", "gh_rerun_failed" -> "github_rerun_failed"
+                "update_workflow", "gh_update_workflow" -> "github_update_workflow"
                 else -> rawToolName
             }
 
@@ -168,6 +171,46 @@ class AgentToolRouter(
                         } else {
                             "Error: Invalid repository format. Use 'owner/repo'."
                         }
+                    }
+                }
+                "github_failed_runs" -> {
+                    val json = extractJsonObject(argValue)
+                    val owner = json?.optString("owner")?.trim().orEmpty()
+                        .ifBlank { argValue.substringBefore("/").trim() }
+                    val repo = json?.optString("repo")?.trim().orEmpty()
+                        .ifBlank { argValue.substringAfter("/", "").substringBefore(" ").trim() }
+                    val limit = json?.optInt("limit", 5) ?: 5
+                    if (owner.isBlank() || repo.isBlank()) {
+                        "Error: Provide 'owner/repo' or JSON {\"owner\":\"...\",\"repo\":\"...\"}."
+                    } else {
+                        githubClient.getFailedWorkflowRuns(owner, repo, limit)
+                    }
+                }
+                "github_rerun_failed" -> {
+                    val json = extractJsonObject(argValue)
+                        ?: return "Error: Expected JSON {\"owner\":\"...\",\"repo\":\"...\",\"run_id\":123456789}."
+                    val owner = json.optString("owner").trim()
+                    val repo = json.optString("repo").trim()
+                    val runId = json.optLong("run_id", -1L)
+                    if (owner.isBlank() || repo.isBlank() || runId <= 0L) {
+                        "Error: Missing valid owner, repo, or run_id."
+                    } else {
+                        githubClient.rerunFailedJobs(owner, repo, runId)
+                    }
+                }
+                "github_update_workflow" -> {
+                    val json = extractJsonObject(argValue)
+                        ?: return "Error: Expected JSON object with owner, repo, path, and content."
+                    val owner = json.optString("owner").trim()
+                    val repo = json.optString("repo").trim()
+                    val path = json.optString("path").trim()
+                    val content = json.optString("content")
+                    val message = json.optString("message", "Update workflow via AI agent")
+                    val branch = json.optString("branch", "main")
+                    if (owner.isBlank() || repo.isBlank() || path.isBlank() || content.isBlank()) {
+                        "Error: Missing required fields (owner, repo, path, content)."
+                    } else {
+                        githubClient.upsertWorkflowFile(owner, repo, path, content, message, branch)
                     }
                 }
                 "read_file" -> {
@@ -654,7 +697,17 @@ class AgentToolRouter(
 
     private fun isSensitiveTool(toolName: String): Boolean {
         val sensitiveTools = listOf(
-            "open_app", "click_text", "type_text", "open_browser", "tap_xy", "write_patch", "ssh", "system_setting", "dumpsys"
+            "open_app",
+            "click_text",
+            "type_text",
+            "open_browser",
+            "tap_xy",
+            "write_patch",
+            "ssh",
+            "system_setting",
+            "dumpsys",
+            "github_rerun_failed",
+            "github_update_workflow"
         )
         return sensitiveTools.contains(toolName)
     }
