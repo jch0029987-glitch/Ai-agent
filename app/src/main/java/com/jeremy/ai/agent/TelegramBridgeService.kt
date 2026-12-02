@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
@@ -475,7 +476,7 @@ class TelegramBridgeService : Service() {
 
     private suspend fun handleGhWatchCommand(chatIdLong: Long, commandText: String, botToken: String) {
         val chatId = chatIdLong.toString()
-        val appCtx = applicationContext
+        val appCtx: Context = applicationContext
         val parts = commandText.trim().split(Regex("\\s+"), limit = 3)
         val sub = parts.getOrNull(1)?.lowercase().orEmpty()
         val arg = parts.getOrNull(2)?.trim().orEmpty()
