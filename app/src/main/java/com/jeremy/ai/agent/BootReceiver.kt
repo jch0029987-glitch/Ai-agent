@@ -7,7 +7,6 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.util.Log
-import com.jeremy.ai.agent.BuildConfig
 
 class BootReceiver : BroadcastReceiver() {
 
@@ -21,34 +20,50 @@ class BootReceiver : BroadcastReceiver() {
             Log.i(TAG, "Device boot or package update detected. Restoring agent schedules...")
 
             try {
-                val botToken = BuildConfig.TELEGRAM_BOT_TOKEN
-                if (botToken.isBlank()) {
+                val alertToken = GitHubTokenStore.getAlertBotToken(context)
+                    .ifBlank { runCatching { BuildConfig.TELEGRAM_BOT_TOKEN }.getOrDefault("") }
+                val alertChatId = GitHubTokenStore.getAlertChatId(context)
+
+                if (alertToken.isBlank()) {
                     Log.w(TAG, "Telegram bot token missing during boot restoration.")
-                    return
+                } else {
+                    restorePendingAlarms(context, alertToken)
                 }
 
-                // Restore pending exact alarms from persistent storage/database
-                restorePendingAlarms(context, botToken)
-
+                restoreGitHubActionsPoll(context, alertChatId, alertToken)
             } catch (e: Exception) {
                 Log.e(TAG, "Critical error during BootReceiver execution: ${e.localizedMessage}", e)
             }
         }
     }
 
-    private fun restorePendingAlarms(context: Context, botToken: String) {
-        // TODO: Query your local SQLite/Room database or encrypted SharedPreferences 
-        // where pending scheduled tasks (chatId, prompt, targetTimestamp) are stored.
-        // Below is the template pattern for re-registering them with AlarmManager:
+    private fun restoreGitHubActionsPoll(context: Context, chatId: Long, botToken: String) {
+        val watchedRepos = GitHubTokenStore.getWatchedRepos(context)
+        if (watchedRepos.isEmpty()) {
+            Log.i(TAG, "No watched GitHub repos configured; skipping poll restore.")
+            return
+        }
 
+        if (chatId == 0L || botToken.isBlank()) {
+            Log.w(TAG, "Missing alert chatId or botToken for GitHub Actions poll restore.")
+            return
+        }
+
+        AlarmReceiver.scheduleGitHubPoll(
+            context = context,
+            chatId = chatId,
+            botToken = botToken
+        )
+        Log.i(TAG, "Restored GitHub Actions polling for ${watchedRepos.size} repo(s) in chat $chatId.")
+    }
+
+    private fun restorePendingAlarms(context: Context, botToken: String) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        
-        // Example placeholder for retrieved pending tasks
-        // val pendingTasks = LocalDatabase.getPendingTasks()
-        val pendingTasks = emptyList<ScheduledTask>() 
+
+        // Query persistent storage here when one-shot task persistence is added
+        val pendingTasks = emptyList<ScheduledTask>()
 
         for (task in pendingTasks) {
-            // Skip if the target time has already passed while the phone was off
             if (task.executeAtTimestamp <= System.currentTimeMillis()) continue
 
             val intent = Intent(context, AlarmReceiver::class.java).apply {
@@ -59,14 +74,13 @@ class BootReceiver : BroadcastReceiver() {
 
             val pendingIntent = PendingIntent.getBroadcast(
                 context,
-                task.chatId.toInt() + task.executeAtTimestamp.toInt(),
+                (task.chatId + task.executeAtTimestamp).toInt(),
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !alarmManager.canScheduleExactAlarms()) {
-                    // Fallback if exact alarm permission was revoked after reboot
                     alarmManager.set(AlarmManager.RTC_WAKEUP, task.executeAtTimestamp, pendingIntent)
                 } else {
                     alarmManager.setExactAndAllowWhileIdle(
