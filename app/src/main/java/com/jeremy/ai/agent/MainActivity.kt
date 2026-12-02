@@ -63,7 +63,6 @@ class MainActivity : ComponentActivity() {
         Manifest.permission.READ_CONTACTS,
         Manifest.permission.ACCESS_FINE_LOCATION,
         Manifest.permission.POST_NOTIFICATIONS,
-        Manifest.permission.READ_EXTERNAL_STORAGE,
         "com.termux.permission.RUN_COMMAND"
     )
 
@@ -97,6 +96,7 @@ class MainActivity : ComponentActivity() {
             agentManager?.setupEngineFromStorage("gemma-4-E2B-it.litertlm")
         }
 
+        restoreGitHubActionsPollIfConfigured()
         startEmbeddedServer()
         startTelegramBridge()
 
@@ -147,6 +147,7 @@ class MainActivity : ComponentActivity() {
                                 val saved = AiBackendConfig.save(applicationContext, updated)
                                 backendSettings = saved
                                 showStartupDialog = false
+                                restoreGitHubActionsPollIfConfigured()
                                 startEmbeddedServer()
                                 startTelegramBridge()
                             },
@@ -157,6 +158,29 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+    }
+
+    private fun restoreGitHubActionsPollIfConfigured() {
+        val repos = GitHubTokenStore.getWatchedRepos(applicationContext)
+        if (repos.isEmpty()) return
+
+        val chatId = GitHubTokenStore.getAlertChatId(applicationContext)
+            .takeIf { it != 0L }
+            ?: TelegramChatContext.activeChatId
+            ?: 0L
+
+        val botToken = GitHubTokenStore.getAlertBotToken(applicationContext)
+            .ifBlank { TelegramChatContext.botToken }
+            .ifBlank { runCatching { BuildConfig.TELEGRAM_BOT_TOKEN }.getOrDefault("") }
+
+        if (chatId != 0L && botToken.isNotBlank()) {
+            AlarmReceiver.scheduleGitHubPoll(
+                context = applicationContext,
+                chatId = chatId,
+                botToken = botToken
+            )
+            Log.i("MainActivity", "Scheduled GitHub Actions poll for ${repos.size} watched repo(s) in chat $chatId.")
         }
     }
 
