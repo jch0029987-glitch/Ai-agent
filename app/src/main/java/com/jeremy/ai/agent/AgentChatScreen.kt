@@ -18,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -26,6 +27,7 @@ import com.jeremy.ai.agent.AgentViewModel
 import com.jeremy.ai.agent.AiBackendConfig
 import com.jeremy.ai.agent.AiBackendMode
 import com.jeremy.ai.agent.BackendStartupDialog
+import com.jeremy.ai.agent.GitHubTokenStore
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -40,6 +42,7 @@ fun AgentChatScreen(
 
     var backendSettings by remember { mutableStateOf(AiBackendConfig.currentSettings) }
     var showBackendDialog by remember { mutableStateOf(false) }
+    var showGitHubDialog by remember { mutableStateOf(false) }
 
     // Updated to match the fixed sequence-length MediaPipe .task file name
     var modelPathInput by remember { mutableStateOf("qwen.task") }
@@ -71,11 +74,17 @@ fun AgentChatScreen(
                 )
             }
 
-            // Action controls row (Backend Picker + Error Logs + Battery Opt)
+            // Action controls row (GitHub Token + Backend Picker + Error Logs + Battery Opt)
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                OutlinedButton(
+                    onClick = { showGitHubDialog = true },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text("GitHub")
+                }
                 OutlinedButton(
                     onClick = {
                         backendSettings = AiBackendConfig.load(context)
@@ -190,6 +199,46 @@ fun AgentChatScreen(
                 Text("Send")
             }
         }
+    }
+
+    if (showGitHubDialog) {
+        var tokenInput by remember { mutableStateOf(GitHubTokenStore.load(context)) }
+        AlertDialog(
+            onDismissRequest = { showGitHubDialog = false },
+            title = { Text("GitHub Personal Access Token") },
+            text = {
+                OutlinedTextField(
+                    value = tokenInput,
+                    onValueChange = { tokenInput = it },
+                    label = { Text("Token (ghp_... / github_pat_...)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    GitHubTokenStore.save(context, tokenInput)
+                    showGitHubDialog = false
+                }) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = {
+                        GitHubTokenStore.clear(context)
+                        tokenInput = ""
+                        showGitHubDialog = false
+                    }) {
+                        Text("Clear")
+                    }
+                    TextButton(onClick = { showGitHubDialog = false }) {
+                        Text("Cancel")
+                    }
+                }
+            }
+        )
     }
 
     if (showBackendDialog) {
