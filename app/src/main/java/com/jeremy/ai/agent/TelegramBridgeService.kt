@@ -337,6 +337,23 @@ class TelegramBridgeService : Service() {
             return
         }
 
+        if (trimmed.equals("/ghtoken", ignoreCase = true) || trimmed.startsWith("/ghtoken ", ignoreCase = true)) {
+            val tokenArg = trimmed.removePrefix("/ghtoken").trim()
+            serviceScope.launch {
+                if (tokenArg.isBlank()) {
+                    val state = if (GitHubTokenStore.hasToken()) "configured" else "missing"
+                    sendTelegramResponse(chatId, "GitHub token: *$state*\nUsage: `/ghtoken <token>` or `/ghtoken clear`", botToken)
+                } else if (tokenArg.equals("clear", ignoreCase = true)) {
+                    GitHubTokenStore.clear(applicationContext)
+                    sendTelegramResponse(chatId, "GitHub token cleared.", botToken)
+                } else {
+                    GitHubTokenStore.save(applicationContext, tokenArg)
+                    sendTelegramResponse(chatId, "GitHub token saved. Delete your token message from chat for safety.", botToken)
+                }
+            }
+            return
+        }
+
         if (trimmed.equals("/ghwatch", ignoreCase = true) || trimmed.startsWith("/ghwatch ", ignoreCase = true)) {
             serviceScope.launch {
                 handleGhWatchCommand(chatIdLong, trimmed, botToken)
