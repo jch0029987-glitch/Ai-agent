@@ -1,6 +1,7 @@
 package com.jeremy.ai.agent
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.core.content.edit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -13,33 +14,29 @@ import java.util.Base64
 object GitHubTokenStore {
     private const val PREFS_NAME = "github_agent_prefs"
     private const val KEY_TOKEN = "github_token"
+    private const val KEY_LAST_FAILED_RUN_PREFIX = "last_failed_run_"
 
     @Volatile
     private var cachedToken: String? = null
 
+    fun prefs(context: Context): SharedPreferences =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
     fun load(context: Context): String {
-        val saved = context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_TOKEN, "")
-            .orEmpty()
-            .trim()
+        val saved = prefs(context).getString(KEY_TOKEN, "").orEmpty().trim()
         cachedToken = saved
         return saved
     }
 
     fun save(context: Context, token: String): String {
         val cleaned = token.trim()
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit { putString(KEY_TOKEN, cleaned) }
+        prefs(context).edit { putString(KEY_TOKEN, cleaned) }
         cachedToken = cleaned
         return cleaned
     }
 
     fun clear(context: Context) {
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit { remove(KEY_TOKEN) }
+        prefs(context).edit { remove(KEY_TOKEN) }
         cachedToken = ""
     }
 
@@ -50,6 +47,16 @@ object GitHubTokenStore {
     }
 
     fun hasToken(): Boolean = resolveToken().isNotEmpty()
+
+    fun getLastAlertedFailedRunId(context: Context, owner: String, repo: String): Long {
+        val key = "$KEY_LAST_FAILED_RUN_PREFIX${owner.trim()}_${repo.trim()}"
+        return prefs(context).getLong(key, -1L)
+    }
+
+    fun setLastAlertedFailedRunId(context: Context, owner: String, repo: String, runId: Long) {
+        val key = "$KEY_LAST_FAILED_RUN_PREFIX${owner.trim()}_${repo.trim()}"
+        prefs(context).edit { putLong(key, runId) }
+    }
 }
 
 class GitHubToolClient(
@@ -86,6 +93,11 @@ class GitHubToolClient(
         }
     }
 
+    private fun readResponseBody(conn: HttpURLConnection): String {
+        val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+        return stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+    }
+
     suspend fun getOpenIssues(owner: String, repo: String, limit: Int = 10): String =
         withContext(Dispatchers.IO) {
             val cleanOwner = owner.trim()
@@ -94,11 +106,11 @@ class GitHubToolClient(
                 return@withContext "Error: Repository must be in 'owner/repo' format."
             }
 
-            val url = "https://api.github.com/repos/$cleanOwner/$cleanRepo/issues?state=open&per_page=$limit"
+            val safeLimit = limit.coerceIn(1, 50)
+            val url = "https://api.github.com/repos/$cleanOwner/$cleanRepo/issues?state=open&per_page=$safeLimit"
             val conn = openGitHubConnection(url, "GET")
             val code = conn.responseCode
-            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader()?.use { it.readText() }.orEmpty()
+            val body = readResponseBody(conn)
             conn.disconnect()
 
             if (code !in 200..299) {
@@ -128,12 +140,15 @@ class GitHubToolClient(
         path: String,
         branch: String = "main"
     ): Pair<String?, String?> = withContext(Dispatchers.IO) {
-        val cleanPath = path.trimStart('/')
-        val url = "https://api.github.com/repos/$owner/$repo/contents/$cleanPath?ref=$branch"
+        val cleanOwner = owner.trim()
+        val cleanRepo = repo.trim()
+        val cleanPath = path.trim().trimStart('/')
+        val cleanBranch = branch.trim().ifBlank { "main" }
+
+        val url = "https://api.github.com/repos/$cleanOwner/$cleanRepo/contents/$cleanPath?ref=$cleanBranch"
         val conn = openGitHubConnection(url, "GET")
         val code = conn.responseCode
-        val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-            ?.bufferedReader()?.use { it.readText() }.orEmpty()
+        val body = readResponseBody(conn)
         conn.disconnect()
 
         if (code !in 200..299) return@withContext null to null
@@ -157,39 +172,45 @@ class GitHubToolClient(
         if (currentToken().isBlank()) {
             return@withContext "Error: GitHub token is not configured. Set it in the GitHub Token menu."
         }
-        val cleanPath = workflowPath.trimStart('/')
+        val cleanOwner = owner.trim()
+        val cleanRepo = repo.trim()
+        val cleanPath = workflowPath.trim().trimStart('/')
+        val cleanBranch = branch.trim().ifBlank { "main" }
+
+        if (cleanOwner.isBlank() || cleanRepo.isBlank()) {
+            return@withContext "Error: Repository owner and name are required."
+        }
         if (!cleanPath.startsWith(".github/workflows/")) {
             return@withContext "Error: Workflow path must start with '.github/workflows/' (got '$cleanPath')."
         }
 
-        val (existingSha, _) = getFileShaAndContent(owner, repo, cleanPath, branch)
+        val (existingSha, _) = getFileShaAndContent(cleanOwner, cleanRepo, cleanPath, cleanBranch)
         val encodedContent = Base64.getEncoder().encodeToString(yamlContent.toByteArray(Charsets.UTF_8))
 
         val payload = JSONObject().apply {
             put("message", commitMessage)
             put("content", encodedContent)
-            put("branch", branch)
+            put("branch", cleanBranch)
             if (existingSha != null) {
                 put("sha", existingSha)
             }
         }
 
-        val url = "https://api.github.com/repos/$owner/$repo/contents/$cleanPath"
+        val url = "https://api.github.com/repos/$cleanOwner/$cleanRepo/contents/$cleanPath"
         val conn = openGitHubConnection(url, "PUT").apply {
             doOutput = true
         }
         conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
 
         val code = conn.responseCode
-        val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-            ?.bufferedReader()?.use { it.readText() }.orEmpty()
+        val body = readResponseBody(conn)
         conn.disconnect()
 
         if (code in 200..299) {
             val commitSha = runCatching {
                 JSONObject(body).optJSONObject("commit")?.optString("sha")?.take(7)
             }.getOrNull().orEmpty()
-            "Successfully updated `$cleanPath` on `$owner/$repo` ($branch) [commit $commitSha]."
+            "Successfully updated `$cleanPath` on `$cleanOwner/$cleanRepo` ($cleanBranch) [commit $commitSha]."
         } else {
             "Error updating workflow (HTTP $code): $body"
         }
@@ -203,11 +224,14 @@ class GitHubToolClient(
         if (currentToken().isBlank()) {
             return@withContext "Error: GitHub token is not configured. Set it in the GitHub Token menu."
         }
-        val url = "https://api.github.com/repos/$owner/$repo/actions/runs?status=failure&per_page=$limit"
+        val cleanOwner = owner.trim()
+        val cleanRepo = repo.trim()
+        val safeLimit = limit.coerceIn(1, 25)
+
+        val url = "https://api.github.com/repos/$cleanOwner/$cleanRepo/actions/runs?status=failure&per_page=$safeLimit"
         val conn = openGitHubConnection(url, "GET")
         val code = conn.responseCode
-        val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-            ?.bufferedReader()?.use { it.readText() }.orEmpty()
+        val body = readResponseBody(conn)
         conn.disconnect()
 
         if (code !in 200..299) {
@@ -215,7 +239,7 @@ class GitHubToolClient(
         }
 
         val runs = JSONObject(body).optJSONArray("workflow_runs") ?: return@withContext "No failed runs found."
-        if (runs.length() == 0) return@withContext "No failed workflow runs on $owner/$repo."
+        if (runs.length() == 0) return@withContext "No failed workflow runs on $cleanOwner/$cleanRepo."
 
         buildString {
             for (i in 0 until runs.length()) {
@@ -225,10 +249,52 @@ class GitHubToolClient(
                 val branch = r.optString("head_branch", "unknown")
                 val sha = r.optString("head_sha").take(7)
                 val htmlUrl = r.optString("html_url")
-                val jobsSummary = getFailedJobsForRun(owner, repo, id)
+                val jobsSummary = getFailedJobsForRun(cleanOwner, cleanRepo, id)
                 append("Run #$id | $name ($branch @ $sha)\nURL: $htmlUrl\nFailed jobs: $jobsSummary\n\n")
             }
         }.trim()
+    }
+
+    suspend fun getLatestNewFailedRun(
+        owner: String,
+        repo: String
+    ): String? = withContext(Dispatchers.IO) {
+        if (currentToken().isBlank()) return@withContext null
+        val appCtx = context?.applicationContext ?: return@withContext null
+
+        val cleanOwner = owner.trim()
+        val cleanRepo = repo.trim()
+        if (cleanOwner.isBlank() || cleanRepo.isBlank()) return@withContext null
+
+        val lastAlertedId = GitHubTokenStore.getLastAlertedFailedRunId(appCtx, cleanOwner, cleanRepo)
+        val url = "https://api.github.com/repos/$cleanOwner/$cleanRepo/actions/runs?status=failure&per_page=1"
+        val conn = openGitHubConnection(url, "GET")
+        val code = conn.responseCode
+        val body = readResponseBody(conn)
+        conn.disconnect()
+
+        if (code !in 200..299) return@withContext null
+
+        val runs = JSONObject(body).optJSONArray("workflow_runs") ?: return@withContext null
+        if (runs.length() == 0) return@withContext null
+
+        val latest = runs.getJSONObject(0)
+        val runId = latest.optLong("id", -1L)
+        if (runId <= 0L || runId == lastAlertedId) return@withContext null
+
+        GitHubTokenStore.setLastAlertedFailedRunId(appCtx, cleanOwner, cleanRepo, runId)
+
+        val name = latest.optString("name", "workflow")
+        val branch = latest.optString("head_branch", "unknown")
+        val sha = latest.optString("head_sha").take(7)
+        val htmlUrl = latest.optString("html_url")
+        val jobsSummary = getFailedJobsForRun(cleanOwner, cleanRepo, runId)
+
+        "⚠️ *GitHub Actions Build Failed*\n" +
+            "Repo: `$cleanOwner/$cleanRepo`\n" +
+            "Run `#$runId` — *$name* (`$branch` @ `$sha`)\n" +
+            "Failed jobs: $jobsSummary\n" +
+            "$htmlUrl"
     }
 
     private fun getFailedJobsForRun(owner: String, repo: String, runId: Long): String {
@@ -238,8 +304,7 @@ class GitHubToolClient(
                 "GET"
             )
             val code = conn.responseCode
-            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader()?.use { it.readText() }.orEmpty()
+            val body = readResponseBody(conn)
             conn.disconnect()
             if (code !in 200..299) return "unable to read jobs (HTTP $code)"
 
@@ -275,18 +340,23 @@ class GitHubToolClient(
         if (currentToken().isBlank()) {
             return@withContext "Error: GitHub token is not configured. Set it in the GitHub Token menu."
         }
-        val url = "https://api.github.com/repos/$owner/$repo/actions/runs/$runId/rerun-failed-jobs"
+        val cleanOwner = owner.trim()
+        val cleanRepo = repo.trim()
+        if (cleanOwner.isBlank() || cleanRepo.isBlank() || runId <= 0L) {
+            return@withContext "Error: Missing valid owner, repo, or run_id."
+        }
+
+        val url = "https://api.github.com/repos/$cleanOwner/$cleanRepo/actions/runs/$runId/rerun-failed-jobs"
         val conn = openGitHubConnection(url, "POST").apply {
             doOutput = true
         }
         conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
         val code = conn.responseCode
-        val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-            ?.bufferedReader()?.use { it.readText() }.orEmpty()
+        val body = readResponseBody(conn)
         conn.disconnect()
 
         if (code in 200..299) {
-            "Triggered re-run of failed jobs for run #$runId on $owner/$repo."
+            "Triggered re-run of failed jobs for run #$runId on $cleanOwner/$cleanRepo."
         } else {
             "Error re-running failed jobs for run #$runId (HTTP $code): $body"
         }
