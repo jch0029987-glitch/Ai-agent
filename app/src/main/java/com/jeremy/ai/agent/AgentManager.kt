@@ -53,7 +53,7 @@ class AgentManager(private val context: Context) {
 
     private val inferenceMutex = Mutex()
 
-    private val githubClient = GitHubToolClient()
+    private val githubClient = GitHubToolClient(context)
     private val toolRouter = AgentToolRouter(context, githubClient)
 
     init {
@@ -75,7 +75,7 @@ class AgentManager(private val context: Context) {
             "press", "find", "read", "patch", "write", "task:", "execute", "git", "shell",
             "search", "alarm", "schedule", "remind", "cron", "scan", "network", "adb",
             "roku", "kodi", "ssh", "ping", "tv", "pair", "setting", "settings", "rollback",
-            "dumpsys", "shizuku"
+            "dumpsys", "shizuku", "github", "workflow", "workflows", "rerun", "run", "runs"
         )
     }
 
@@ -564,12 +564,17 @@ class AgentManager(private val context: Context) {
                       * roku -> ARG JSON: {"device":"roku","action":"active_app"}
                       * kodi -> ARG JSON: {"device":"kodi","method":"Player.GetActivePlayers"}
                       * ssh -> ARG JSON: {"host":"...","command":"..."}
+                    - GitHub & Actions tools:
+                      * github_get_issues -> ARG: owner/repo
+                      * github_failed_runs -> ARG JSON: {"owner":"...","repo":"...","limit":5} (or owner/repo)
+                      * github_rerun_failed -> ARG JSON: {"owner":"...","repo":"...","run_id":123456789}
+                      * github_update_workflow -> ARG JSON: {"owner":"...","repo":"...","path":".github/workflows/build.yml","content":"...","message":"...","branch":"main"}
                     - Local Pixel screen/shell/file/settings tools:
                       * system_setting -> ARG JSON: {"table":"global","action":"get","key":"stay_on_while_plugged_in"} or {"table":"global","action":"put","key":"stay_on_while_plugged_in","value":"3"} or {"action":"rollback"}
                       * dumpsys -> ARG JSON: {"service":"battery"} (allowed: battery, batterystats, meminfo, activity, window, procstats, deviceidle, package)
                       * execute_shell -> runs via Shizuku (UID 2000) when available, with Termux shell fallback
                       * get_screen_content (no ARG needed; reads local phone screen only, not TV/ADB)
-                      * patch_file, search_code, read_file, write_patch, open_browser, github_get_issues, get_recent_notifications, open_app, get_installed_apps, click_text, type_text, tap_xy, scroll_down, scroll_up, go_home, go_back, schedule_alarm, add_cron_job, finish
+                      * patch_file, search_code, read_file, write_patch, open_browser, get_recent_notifications, open_app, get_installed_apps, click_text, type_text, tap_xy, scroll_down, scroll_up, go_home, go_back, schedule_alarm, add_cron_job, finish
                     - Once a tool returns the requested information, immediately call TOOL: finish with ARG: a clear answer. Never repeat a tool that already succeeded or returned an error.
                 """.trimIndent()
 
@@ -622,6 +627,9 @@ class AgentManager(private val context: Context) {
                     "ping", "services", "health_check" -> "service_ping"
                     "setting", "settings", "secure_setting" -> "system_setting"
                     "dump", "dump_service" -> "dumpsys"
+                    "failed_runs", "gh_failed_runs" -> "github_failed_runs"
+                    "rerun_failed", "gh_rerun_failed" -> "github_rerun_failed"
+                    "update_workflow", "gh_update_workflow" -> "github_update_workflow"
                     else -> rawToolName
                 }
 
