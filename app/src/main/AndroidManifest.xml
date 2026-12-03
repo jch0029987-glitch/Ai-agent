@@ -102,6 +102,10 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.ASSIST" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
 
         <!-- Transparent App Picker Dialog Activity -->
@@ -153,6 +157,7 @@
         <!-- System Voice Interaction Service for Default Assistant Integration -->
         <service
             android:name=".AgentVoiceInteractionService"
+            android:label="@string/app_name"
             android:permission="android.permission.BIND_VOICE_INTERACTION"
             android:exported="true">
             <intent-filter>
@@ -163,9 +168,26 @@
                 android:resource="@xml/voice_interaction_service" />
         </service>
 
+        <!-- Assistant Session Service Bound by VoiceInteractionService -->
+        <service
+            android:name=".AgentVoiceInteractionSessionService"
+            android:permission="android.permission.BIND_VOICE_INTERACTION"
+            android:exported="true" />
+
+        <!-- Speech Recognition Service Bound by Voice Interaction -->
+        <service
+            android:name=".AgentRecognitionService"
+            android:label="@string/app_name"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.speech.RecognitionService" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </service>
+
         <!-- Termux Callback Broadcast Receiver -->
         <receiver
-            android:name="com.jeremy.ai.backend.TermuxResultReceiver"
+            android:name="com.jeremy.ai.agent.TermuxResultReceiver"
             android:exported="false" />
 
         <!-- Alarm Trigger Broadcast Receiver -->
