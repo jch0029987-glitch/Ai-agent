@@ -350,30 +350,3 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             }
         }
     }
-
-    private fun setupGlobalCrashHandler() {
-        val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            val stackTrace = throwable.stackTraceToString()
-            val errorMsg = if (stackTrace.length > 500) stackTrace.substring(0, 500) + "..." else stackTrace
-
-            NotificationHelper.postError(
-                applicationContext,
-                "Fatal Crash (${thread.name})",
-                errorMsg
-            )
-
-            defaultHandler?.uncaughtException(thread, throwable)
-        }
-    }
-
-    private fun checkAndRequestPermissions() {
-        val missingPermissions = requiredPermissions.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }.toTypedArray()
-
-        if (missingPermissions.isNotEmpty()) {
-            permissionLauncher.launch(missingPermissions)
-        }
-    }
-}
