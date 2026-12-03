@@ -1,6 +1,13 @@
 package com.jeremy.ai.agent.ui
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Bundle
 import android.os.Environment
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -21,6 +28,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.jeremy.ai.agent.AgentUiState
 import com.jeremy.ai.agent.AgentViewModel
@@ -30,11 +38,14 @@ import com.jeremy.ai.agent.BackendStartupDialog
 import com.jeremy.ai.agent.GitHubTokenStore
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.Locale
 
 @Composable
 fun AgentChatScreen(
     viewModel: AgentViewModel = viewModel(),
-    requestBatteryExemption: () -> Unit = {}
+    requestBatteryExemption: () -> Unit = {},
+    voiceTriggerSignal: Int = 0,
+    onSpeakReply: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsState()
@@ -50,6 +61,120 @@ fun AgentChatScreen(
 
     // State to toggle the built-in Error Log Viewer dialog
     var showLogDialog by remember { mutableStateOf(false) }
+
+    // Speech-to-Text state
+    var isListening by remember { mutableStateOf(false) }
+    var lastSpokenMessageId by remember { mutableStateOf<String?>(null) }
+
+    val speechRecognizer = remember(context) {
+        if (SpeechRecognizer.isRecognitionAvailable(context)) {
+            SpeechRecognizer.createSpeechRecognizer(context)
+        } else {
+            null
+        }
+    }
+
+    fun startVoiceCapture() {
+        val hasAudioPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!hasAudioPermission || speechRecognizer == null) {
+            return
+        }
+
+        val recognizerIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        }
+
+        speechRecognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {
+                isListening = true
+            }
+
+            override fun onBeginningOfSpeech() {}
+
+            override fun onRmsChanged(rmsdB: Float) {}
+
+            override fun onBufferReceived(buffer: ByteArray?) {}
+
+            override fun onEndOfSpeech() {
+                isListening = false
+            }
+
+            override fun onError(error: Int) {
+                isListening = false
+            }
+
+            override fun onResults(results: Bundle?) {
+                isListening = false
+                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                val transcript = matches?.firstOrNull()?.trim().orEmpty()
+                if (transcript.isNotEmpty()) {
+                    promptInput = ""
+                    viewModel.generateResponseForCurrentSession(transcript)
+                }
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                val partials = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                val partialText = partials?.firstOrNull()?.trim().orEmpty()
+                if (partialText.isNotEmpty()) {
+                    promptInput = partialText
+                }
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+
+        try {
+            speechRecognizer.cancel()
+            speechRecognizer.startListening(recognizerIntent)
+        } catch (_: Exception) {
+            isListening = false
+        }
+    }
+
+    fun stopVoiceCapture() {
+        try {
+            speechRecognizer?.stopListening()
+        } catch (_: Exception) {
+        }
+        isListening = false
+    }
+
+    DisposableEffect(speechRecognizer) {
+        onDispose {
+            speechRecognizer?.destroy()
+        }
+    }
+
+    // Auto-start listening when triggered via default assistant gesture
+    LaunchedEffect(voiceTriggerSignal) {
+        if (voiceTriggerSignal > 0) {
+            startVoiceCapture()
+        }
+    }
+
+    // Speak the latest non-user reply when generation completes
+    LaunchedEffect(uiState, currentSession?.messages?.size) {
+        if (uiState is AgentUiState.Success) {
+            val messages = currentSession?.messages.orEmpty()
+            val latestReply = messages.lastOrNull {
+                !it.sender.equals("user", ignoreCase = true) && !it.sender.equals("you", ignoreCase = true)
+            }
+            if (latestReply != null) {
+                val fingerprint = "${latestReply.sender}:${latestReply.text.hashCode()}"
+                if (fingerprint != lastSpokenMessageId) {
+                    lastSpokenMessageId = fingerprint
+                    onSpeakReply(latestReply.text)
+                }
+            }
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Row(
@@ -132,8 +257,13 @@ fun AgentChatScreen(
         Spacer(modifier = Modifier.height(12.dp))
 
         // UI State / Status Banner
-        val (bannerContainerColor, bannerContentColor, statusMessage) = when (uiState) {
-            is AgentUiState.Idle -> Triple(
+        val (bannerContainerColor, bannerContentColor, statusMessage) = when {
+            isListening -> Triple(
+                MaterialTheme.colorScheme.secondaryContainer,
+                MaterialTheme.colorScheme.onSecondaryContainer,
+                "Status: Listening for voice command..."
+            )
+            uiState is AgentUiState.Idle -> Triple(
                 MaterialTheme.colorScheme.surfaceVariant,
                 MaterialTheme.colorScheme.onSurfaceVariant,
                 if (backendSettings.mode == AiBackendMode.OLLAMA) {
@@ -142,11 +272,12 @@ fun AgentChatScreen(
                     "Status: Ready to load local model."
                 }
             )
-            is AgentUiState.Loading -> Triple(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant, (uiState as AgentUiState.Loading).message)
-            is AgentUiState.Ready -> Triple(MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer, "Status: Engine initialized and ready!")
-            is AgentUiState.Generating -> Triple(MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer, "Status: Generating response...")
-            is AgentUiState.Success -> Triple(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant, "Status: Response complete.")
-            is AgentUiState.Error -> Triple(MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer, "Status Error: ${(uiState as AgentUiState.Error).message}")
+            uiState is AgentUiState.Loading -> Triple(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant, (uiState as AgentUiState.Loading).message)
+            uiState is AgentUiState.Ready -> Triple(MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer, "Status: Engine initialized and ready!")
+            uiState is AgentUiState.Generating -> Triple(MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer, "Status: Generating response...")
+            uiState is AgentUiState.Success -> Triple(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant, "Status: Response complete.")
+            uiState is AgentUiState.Error -> Triple(MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer, "Status Error: ${(uiState as AgentUiState.Error).message}")
+            else -> Triple(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant, "Status: Ready.")
         }
 
         Card(
@@ -177,7 +308,10 @@ fun AgentChatScreen(
         Spacer(modifier = Modifier.height(8.dp))
 
         // Prompt Execution Box
-        Row(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             OutlinedTextField(
                 value = promptInput,
                 onValueChange = { promptInput = it },
@@ -185,7 +319,17 @@ fun AgentChatScreen(
                 modifier = Modifier.weight(1f),
                 enabled = uiState !is AgentUiState.Loading && uiState !is AgentUiState.Generating
             )
-            Spacer(modifier = Modifier.width(8.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            OutlinedButton(
+                onClick = {
+                    if (isListening) stopVoiceCapture() else startVoiceCapture()
+                },
+                enabled = uiState !is AgentUiState.Loading && uiState !is AgentUiState.Generating,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp)
+            ) {
+                Text(if (isListening) "Stop" else "Mic")
+            }
+            Spacer(modifier = Modifier.width(6.dp))
             Button(
                 onClick = {
                     if (promptInput.isNotBlank()) {
