@@ -6,6 +6,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -13,6 +14,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.speech.tts.TextToSpeech
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,14 +49,23 @@ import io.ktor.server.sse.SSE
 import io.ktor.server.websocket.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
+import java.util.Locale
 import kotlin.time.Duration.Companion.seconds
 
-class MainActivity : ComponentActivity() {
+class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     private var ktorServer: EmbeddedServer<*, *>? = null
     private var agentManager: AgentManager? = null
+    private var tts: TextToSpeech? = null
+    private var ttsReady: Boolean = false
+
+    private val _voiceTriggerCount = MutableStateFlow(0)
+    val voiceTriggerCount: StateFlow<Int> = _voiceTriggerCount.asStateFlow()
 
     private val requiredPermissions = arrayOf(
         Manifest.permission.CAMERA,
@@ -78,6 +90,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+
+        tts = TextToSpeech(this, this)
 
         ShizukuBridge.registerListeners()
         ShizukuBridge.requestPermissionIfNeeded()
@@ -128,6 +142,7 @@ class MainActivity : ComponentActivity() {
             var showStartupDialog by remember {
                 mutableStateOf(backendSettings.showOnStartup)
             }
+            val triggerSignal by voiceTriggerCount.collectAsState()
 
             MaterialTheme {
                 Surface(
@@ -137,7 +152,9 @@ class MainActivity : ComponentActivity() {
                     color = MaterialTheme.colorScheme.background
                 ) {
                     AgentChatScreen(
-                        requestBatteryExemption = { requestIgnoreBatteryOptimizations() }
+                        requestBatteryExemption = { requestIgnoreBatteryOptimizations() },
+                        voiceTriggerSignal = triggerSignal,
+                        onSpeakReply = { text -> speakAssistantReply(text) }
                     )
 
                     if (showStartupDialog) {
@@ -158,6 +175,53 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+
+        handleAssistantIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAssistantIntent(intent)
+    }
+
+    private fun handleAssistantIntent(intent: Intent?) {
+        val triggeredByAssistant = intent?.getBooleanExtra("TRIGGERED_BY_ASSISTANT", false) == true ||
+            intent?.getBooleanExtra("start_voice_listening", false) == true ||
+            intent?.action == Intent.ACTION_ASSIST ||
+            intent?.action == "com.jeremy.ai.agent.ACTION_VOICE_ASSIST"
+
+        if (triggeredByAssistant) {
+            _voiceTriggerCount.value = _voiceTriggerCount.value + 1
+        }
+    }
+
+    override fun onInit(status: Int) {
+        if (status == TextToSpeech.SUCCESS) {
+            val langResult = tts?.setLanguage(Locale.getDefault())
+            val audioAttrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            tts?.setAudioAttributes(audioAttrs)
+            ttsReady = langResult != TextToSpeech.LANG_MISSING_DATA &&
+                langResult != TextToSpeech.LANG_NOT_SUPPORTED
+        } else {
+            ttsReady = false
+            Log.w("MainActivity", "TextToSpeech init failed with status=$status")
+        }
+    }
+
+    fun speakAssistantReply(rawText: String) {
+        if (!ttsReady) return
+        val cleaned = rawText
+            .replace(Regex("```[\\s\\S]*?```"), " code block ")
+            .replace(Regex("[`*_#>-]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (cleaned.isNotEmpty()) {
+            tts?.speak(cleaned, TextToSpeech.QUEUE_FLUSH, null, "agent_tts_${System.currentTimeMillis()}")
         }
     }
 
@@ -226,6 +290,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         ShizukuBridge.unregisterListeners()
+        tts?.stop()
+        tts?.shutdown()
+        tts = null
         super.onDestroy()
         try {
             ktorServer?.stop(1000, 2000)
@@ -276,13 +343,10 @@ class MainActivity : ComponentActivity() {
         val powerManager = getSystemService(POWER_SERVICE) as PowerManager
         if (!powerManager.isIgnoringBatteryOptimizations(packageName)) {
             try {
-                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                    data = Uri.parse("package:$packageName")
-                }
+                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
                 startActivity(intent)
             } catch (e: Exception) {
-                val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                startActivity(intent)
+                Log.e("MainActivity", "Failed to open battery optimization settings", e)
             }
         }
     }
