@@ -118,15 +118,15 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val client = HttpClient(CIO)
-                val token = BuildConfig.TELEGRAM_BOT_TOKEN
-                val url = "https://api.telegram.org/bot$token/getMe"
-
-                val response = client.get(url).bodyAsText()
-                client.close()
-
-                Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(this@MainActivity, "API Test OK: $response", Toast.LENGTH_LONG).show()
+                val token = runCatching { BuildConfig.TELEGRAM_BOT_TOKEN }.getOrDefault("")
+                if (token.isNotBlank()) {
+                    val url = "https://api.telegram.org/bot$token/getMe"
+                    val response = client.get(url).bodyAsText()
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(this@MainActivity, "API Test OK: $response", Toast.LENGTH_LONG).show()
+                    }
                 }
+                client.close()
             } catch (e: Exception) {
                 Handler(Looper.getMainLooper()).post {
                     Toast.makeText(this@MainActivity, "API Test Failed: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
@@ -154,7 +154,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     AgentChatScreen(
                         requestBatteryExemption = { requestIgnoreBatteryOptimizations() },
                         voiceTriggerSignal = triggerSignal,
-                        onSpeakReply = { text -> speakAssistantReply(text) }
+                        onSpeakReply = { text -> speakAssistantReply(text) },
+                        onStopSpeaking = { stopSpeaking() }
                     )
 
                     if (showStartupDialog) {
@@ -225,6 +226,14 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    fun stopSpeaking() {
+        try {
+            tts?.stop()
+        } catch (e: Exception) {
+            Log.w("MainActivity", "Failed to stop TTS", e)
+        }
+    }
+
     private fun restoreGitHubActionsPollIfConfigured() {
         val repos = GitHubTokenStore.getWatchedRepos(applicationContext)
         if (repos.isEmpty()) return
@@ -290,7 +299,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         ShizukuBridge.unregisterListeners()
-        tts?.stop()
+        stopSpeaking()
         tts?.shutdown()
         tts = null
         super.onDestroy()
