@@ -343,10 +343,16 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         val powerManager = getSystemService(POWER_SERVICE) as PowerManager
         if (!powerManager.isIgnoringBatteryOptimizations(packageName)) {
             try {
-                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:$packageName")
+                }
                 startActivity(intent)
-            } catch (e: Exception) {
-                Log.e("MainActivity", "Failed to open battery optimization settings", e)
+            } catch (_: Exception) {
+                try {
+                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                } catch (e: Exception) {
+                    Log.e("MainActivity", "Failed to open battery optimization settings", e)
+                }
             }
         }
     }
