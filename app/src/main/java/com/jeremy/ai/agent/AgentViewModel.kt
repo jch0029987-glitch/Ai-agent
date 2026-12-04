@@ -12,6 +12,7 @@ import com.jeremy.ai.agent.data.AppDatabase
 import com.jeremy.ai.agent.data.ChatMessageEntity
 import com.jeremy.ai.agent.data.ChatSessionEntity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -51,6 +52,8 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
     var isServerRunning by mutableStateOf(false)
         private set
 
+    private var messagesJob: Job? = null
+
     val currentSession: ChatSession?
         get() = sessions.find { it.id == currentSessionId }
 
@@ -73,7 +76,8 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     sessions = updatedSessions
-                    if (currentSessionId == null && updatedSessions.isNotEmpty()) {
+                    val activeId = currentSessionId
+                    if (activeId == null || updatedSessions.none { it.id == activeId }) {
                         selectSession(updatedSessions.first().id)
                     }
                 }
@@ -93,7 +97,7 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun checkLocalPort(port: Int): Boolean = withContext(Dispatchers.IO) {
         try {
             Socket("127.0.0.1", port).use { true }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             false
         }
     }
@@ -106,7 +110,7 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
         try {
             val logFile = File(appContext.filesDir, "agent_error_log.txt")
             val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
-            
+
             val errorContent = buildString {
                 appendLine("========================================")
                 appendLine("TIMESTAMP: $timestamp")
@@ -116,7 +120,7 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
                 appendLine(throwable.stackTraceToString())
                 appendLine("========================================\n")
             }
-            
+
             logFile.appendText(errorContent)
             Log.e(tag, "Logged error to internal storage: ${logFile.absolutePath}", throwable)
         } catch (e: Exception) {
@@ -138,7 +142,8 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectSession(sessionId: String) {
         currentSessionId = sessionId
-        viewModelScope.launch {
+        messagesJob?.cancel()
+        messagesJob = viewModelScope.launch {
             try {
                 chatDao.getMessagesForSession(sessionId).collectLatest { messageEntities ->
                     val mappedMessages = messageEntities.map { ChatMessageItem(it.sender, it.text) }
@@ -160,8 +165,10 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _uiState.value = AgentUiState.Loading("Connecting to local engine...")
             try {
-                val result = agentManager.setupEngineFromStorage(fileName)
-                
+                val result = withContext(Dispatchers.IO) {
+                    agentManager.setupEngineFromStorage(fileName)
+                }
+
                 _uiState.value = if (result.isSuccess) {
                     AgentUiState.Ready
                 } else {
@@ -185,9 +192,9 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
                 chatDao.insertMessage(ChatMessageEntity(sessionId = sessionId, sender = "User", text = prompt))
 
                 _uiState.value = AgentUiState.Generating
-                
+
                 // 2. Execute agent loop
-                val result = agentManager.promptAgent(prompt) { token -> }
+                val result = agentManager.promptAgent(prompt) { _ -> }
 
                 // 3. Persist agent response/result to Room DB
                 chatDao.insertMessage(ChatMessageEntity(sessionId = sessionId, sender = "Muse", text = result))
@@ -195,7 +202,7 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Throwable) {
                 // Catch native errors, JNI issues, or coroutine exceptions and write them securely
                 dumpErrorToStorage("generateResponseForCurrentSession", e)
-                
+
                 val errorMsg = e.localizedMessage ?: "Native execution error"
                 chatDao.insertMessage(ChatMessageEntity(sessionId = sessionId, sender = "System", text = "Error: $errorMsg"))
                 _uiState.value = AgentUiState.Error(errorMsg)
@@ -204,6 +211,7 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        messagesJob?.cancel()
         super.onCleared()
         try {
             agentManager.shutdown()
