@@ -9,11 +9,15 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Search
@@ -22,10 +26,13 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -40,20 +47,25 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AgentChatScreen(
     viewModel: AgentViewModel = viewModel(),
     requestBatteryExemption: () -> Unit = {},
     voiceTriggerSignal: Int = 0,
-    onSpeakReply: (String) -> Unit = {}
+    onSpeakReply: (String) -> Unit = {},
+    onStopSpeaking: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsState()
     val currentSession = viewModel.currentSession
+    val messages = currentSession?.messages ?: emptyList()
 
     var backendSettings by remember { mutableStateOf(AiBackendConfig.currentSettings) }
     var showBackendDialog by remember { mutableStateOf(false) }
     var showGitHubDialog by remember { mutableStateOf(false) }
+    var showModelLoader by remember { mutableStateOf(false) }
+    var showSessionSheet by remember { mutableStateOf(false) }
 
     // Updated to match the fixed sequence-length MediaPipe .task file name
     var modelPathInput by remember { mutableStateOf("qwen.task") }
@@ -62,9 +74,13 @@ fun AgentChatScreen(
     // State to toggle the built-in Error Log Viewer dialog
     var showLogDialog by remember { mutableStateOf(false) }
 
-    // Speech-to-Text state
+    // Speech-to-Text & TTS state
     var isListening by remember { mutableStateOf(false) }
+    var isSpeaking by remember { mutableStateOf(false) }
     var lastSpokenMessageId by remember { mutableStateOf<String?>(null) }
+
+    val chatListState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
 
     val speechRecognizer = remember(context) {
         if (SpeechRecognizer.isRecognitionAvailable(context)) {
@@ -74,7 +90,13 @@ fun AgentChatScreen(
         }
     }
 
+    fun stopSpeechOutput() {
+        onStopSpeaking()
+        isSpeaking = false
+    }
+
     fun startVoiceCapture() {
+        stopSpeechOutput()
         val hasAudioPermission = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECORD_AUDIO
@@ -148,6 +170,7 @@ fun AgentChatScreen(
 
     DisposableEffect(speechRecognizer) {
         onDispose {
+            onStopSpeaking()
             speechRecognizer?.destroy()
         }
     }
@@ -160,9 +183,8 @@ fun AgentChatScreen(
     }
 
     // Speak the latest non-user reply when generation completes
-    LaunchedEffect(uiState, currentSession?.messages?.size) {
+    LaunchedEffect(uiState, messages.size) {
         if (uiState is AgentUiState.Success) {
-            val messages = currentSession?.messages.orEmpty()
             val latestReply = messages.lastOrNull {
                 !it.sender.equals("user", ignoreCase = true) && !it.sender.equals("you", ignoreCase = true)
             }
@@ -170,177 +192,412 @@ fun AgentChatScreen(
                 val fingerprint = "${latestReply.sender}:${latestReply.text.hashCode()}"
                 if (fingerprint != lastSpokenMessageId) {
                     lastSpokenMessageId = fingerprint
+                    isSpeaking = true
                     onSpeakReply(latestReply.text)
                 }
             }
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+    // Scroll to bottom when new messages arrive
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) {
+            chatListState.animateScrollToItem(messages.size - 1)
+        }
+    }
+
+    val isBusy = uiState is AgentUiState.Loading || uiState is AgentUiState.Generating
+    val backendLabel = if (backendSettings.mode == AiBackendMode.OLLAMA) {
+        val visionTag = backendSettings.ollamaVisionModel?.let { " + $it" } ?: ""
+        "Ollama • ${backendSettings.ollamaCoderModel}$visionTag"
+    } else {
+        "Local LiteRT-LM"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+    ) {
+        // Minimal Gemini/ChatGPT-inspired Header
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("AI Agent", style = MaterialTheme.typography.headlineSmall)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Muse",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable { showSessionSheet = true }
+                    ) {
+                        Text(
+                            text = "Sessions",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
                 Spacer(modifier = Modifier.height(2.dp))
-                // Live Ktor Server Status Indicator Badge
-                ServerStatusBadge(isOnline = viewModel.isServerRunning)
-                Text(
-                    text = if (backendSettings.mode == AiBackendMode.OLLAMA) {
-                        val visionTag = backendSettings.ollamaVisionModel?.let { " + $it" } ?: ""
-                        "Backend: Ollama (${backendSettings.ollamaCoderModel}$visionTag)"
-                    } else {
-                        "Backend: Local LiteRT-LM"
-                    },
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ServerStatusBadge(isOnline = viewModel.isServerRunning)
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable {
+                                backendSettings = AiBackendConfig.load(context)
+                                showBackendDialog = true
+                            }
+                    ) {
+                        Text(
+                            text = backendLabel,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
             }
 
-            // Action controls row (GitHub Token + Backend Picker + Error Logs + Battery Opt)
             Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 OutlinedButton(
                     onClick = { showGitHubDialog = true },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(32.dp)
                 ) {
-                    Text("GitHub")
+                    Text("GitHub", fontSize = 12.sp)
                 }
                 OutlinedButton(
-                    onClick = {
-                        backendSettings = AiBackendConfig.load(context)
-                        showBackendDialog = true
-                    },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    onClick = { showModelLoader = !showModelLoader },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(32.dp)
                 ) {
-                    Text("Backend")
+                    Text("Model", fontSize = 12.sp)
                 }
-                IconButton(onClick = { showLogDialog = true }) {
+                IconButton(
+                    onClick = { showLogDialog = true },
+                    modifier = Modifier.size(34.dp)
+                ) {
                     Icon(
                         imageVector = Icons.Default.Warning,
                         contentDescription = "View Error Logs",
-                        tint = MaterialTheme.colorScheme.error
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
-                Button(
+                FilledTonalButton(
                     onClick = requestBatteryExemption,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(32.dp)
                 ) {
-                    Text("Battery")
+                    Text("Battery", fontSize = 12.sp)
                 }
             }
         }
+
+        // Collapsible Local Model Loader (keeps main canvas clean unless expanded)
+        if (showModelLoader) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = modelPathInput,
+                        onValueChange = { modelPathInput = it },
+                        label = { Text("Local Model File / Path") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            viewModel.initializeModelFromDownloads(modelPathInput)
+                            showModelLoader = false
+                        }
+                    ) {
+                        Text("Load")
+                    }
+                }
+            }
+        }
+
         Spacer(modifier = Modifier.height(8.dp))
 
-        // Model Path Input Row (for local LiteRT-LM / .task files)
-        Row(modifier = Modifier.fillMaxWidth()) {
-            OutlinedTextField(
-                value = modelPathInput,
-                onValueChange = { modelPathInput = it },
-                label = { Text("Local Model File Name / Path") },
-                modifier = Modifier.weight(1f)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Button(
-                onClick = {
-                    viewModel.initializeModelFromDownloads(modelPathInput)
-                }
-            ) {
-                Text("Load")
-            }
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // UI State / Status Banner
-        val (bannerContainerColor, bannerContentColor, statusMessage) = when {
+        // Compact Status Pill when active, listening, speaking, or errored
+        val (statusBg, statusFg, statusText) = when {
             isListening -> Triple(
-                MaterialTheme.colorScheme.secondaryContainer,
-                MaterialTheme.colorScheme.onSecondaryContainer,
-                "Status: Listening for voice command..."
+                MaterialTheme.colorScheme.primaryContainer,
+                MaterialTheme.colorScheme.onPrimaryContainer,
+                "Listening..."
             )
-            uiState is AgentUiState.Idle -> Triple(
-                MaterialTheme.colorScheme.surfaceVariant,
-                MaterialTheme.colorScheme.onSurfaceVariant,
-                if (backendSettings.mode == AiBackendMode.OLLAMA) {
-                    "Status: Ready via Ollama (${backendSettings.ollamaCoderModel})."
-                } else {
-                    "Status: Ready to load local model."
-                }
+            uiState is AgentUiState.Loading -> Triple(
+                MaterialTheme.colorScheme.surfaceContainerHigh,
+                MaterialTheme.colorScheme.onSurface,
+                (uiState as AgentUiState.Loading).message
             )
-            uiState is AgentUiState.Loading -> Triple(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant, (uiState as AgentUiState.Loading).message)
-            uiState is AgentUiState.Ready -> Triple(MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer, "Status: Engine initialized and ready!")
-            uiState is AgentUiState.Generating -> Triple(MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer, "Status: Generating response...")
-            uiState is AgentUiState.Success -> Triple(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant, "Status: Response complete.")
-            uiState is AgentUiState.Error -> Triple(MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer, "Status Error: ${(uiState as AgentUiState.Error).message}")
-            else -> Triple(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant, "Status: Ready.")
+            uiState is AgentUiState.Generating -> Triple(
+                MaterialTheme.colorScheme.tertiaryContainer,
+                MaterialTheme.colorScheme.onTertiaryContainer,
+                "Thinking..."
+            )
+            uiState is AgentUiState.Error -> Triple(
+                MaterialTheme.colorScheme.errorContainer,
+                MaterialTheme.colorScheme.onErrorContainer,
+                "Error: ${(uiState as AgentUiState.Error).message}"
+            )
+            else -> Triple(null, null, null)
         }
 
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = bannerContainerColor)
-        ) {
-            Text(
-                text = statusMessage,
-                modifier = Modifier.padding(12.dp),
-                color = bannerContentColor,
-                style = MaterialTheme.typography.bodyMedium
-            )
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // Chat Message Thread from Current Session
-        LazyColumn(modifier = Modifier.weight(1f)) {
-            items(currentSession?.messages ?: emptyList()) { msg ->
+        if (statusText != null && statusBg != null && statusFg != null) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = statusBg,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+            ) {
                 Text(
-                    text = "${msg.sender}: ${msg.text}",
-                    modifier = Modifier.padding(vertical = 4.dp),
-                    style = MaterialTheme.typography.bodyLarge
+                    text = statusText,
+                    color = statusFg,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                 )
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        // Main Conversation Canvas or Empty Starter State
+        if (messages.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(horizontal = 24.dp)
+                ) {
+                    Text(
+                        text = "What can I help with?",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = "Voice assistant, device controls, GitHub CI, or local models.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        } else {
+            LazyColumn(
+                state = chatListState,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(vertical = 4.dp)
+            ) {
+                items(messages) { msg ->
+                    val isUser = msg.sender.equals("user", ignoreCase = true) ||
+                        msg.sender.equals("you", ignoreCase = true)
 
-        // Prompt Execution Box
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(
+                                topStart = 18.dp,
+                                topEnd = 18.dp,
+                                bottomStart = if (isUser) 18.dp else 4.dp,
+                                bottomEnd = if (isUser) 4.dp else 18.dp
+                            ),
+                            color = if (isUser) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerLow
+                            },
+                            modifier = Modifier.widthIn(max = 340.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                                if (!isUser) {
+                                    Text(
+                                        text = msg.sender,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                }
+                                Text(
+                                    text = msg.text,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = if (isUser) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Quick-Action Starter Chips + Stop Voice Output Chip
+        val quickPrompts = listOf(
+            "Check watched GitHub workflows",
+            "Device battery & network status",
+            "Summarize recent notifications"
+        )
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            OutlinedTextField(
-                value = promptInput,
-                onValueChange = { promptInput = it },
-                label = { Text("Ask Muse...") },
-                modifier = Modifier.weight(1f),
-                enabled = uiState !is AgentUiState.Loading && uiState !is AgentUiState.Generating
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            OutlinedButton(
-                onClick = {
-                    if (isListening) stopVoiceCapture() else startVoiceCapture()
-                },
-                enabled = uiState !is AgentUiState.Loading && uiState !is AgentUiState.Generating,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp)
-            ) {
-                Text(if (isListening) "Stop" else "Mic")
-            }
-            Spacer(modifier = Modifier.width(6.dp))
-            Button(
-                onClick = {
-                    if (promptInput.isNotBlank()) {
-                        val userMsg = promptInput
-                        promptInput = ""
-                        viewModel.generateResponseForCurrentSession(userMsg)
+            if (isSpeaking) {
+                AssistChip(
+                    onClick = { stopSpeechOutput() },
+                    label = {
+                        Text(
+                            "Stop Voice",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.error
+                        )
                     }
-                },
-                enabled = uiState !is AgentUiState.Loading && uiState !is AgentUiState.Generating
+                )
+            }
+            quickPrompts.forEach { suggestion ->
+                AssistChip(
+                    onClick = {
+                        if (!isBusy) {
+                            stopSpeechOutput()
+                            viewModel.generateResponseForCurrentSession(suggestion)
+                        }
+                    },
+                    label = { Text(suggestion, fontSize = 12.sp, maxLines = 1) },
+                    enabled = !isBusy
+                )
+            }
+        }
+
+        // Floating Composer Pill
+        Surface(
+            shape = RoundedCornerShape(26.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            tonalElevation = 2.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Send")
+                TextField(
+                    value = promptInput,
+                    onValueChange = { promptInput = it },
+                    placeholder = { Text("Ask Muse...") },
+                    enabled = !isBusy,
+                    maxLines = 4,
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = Color.Transparent,
+                        unfocusedContainerColor = Color.Transparent,
+                        disabledContainerColor = Color.Transparent,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent,
+                        disabledIndicatorColor = Color.Transparent
+                    ),
+                    modifier = Modifier.weight(1f)
+                )
+
+                TextButton(
+                    onClick = {
+                        if (isListening) stopVoiceCapture() else startVoiceCapture()
+                    },
+                    enabled = !isBusy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = if (isListening) "Stop" else "Mic",
+                        fontWeight = if (isListening) FontWeight.Bold else FontWeight.Medium,
+                        color = if (isListening) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                FilledIconButton(
+                    onClick = {
+                        val trimmed = promptInput.trim()
+                        if (trimmed.isNotEmpty() && !isBusy) {
+                            stopSpeechOutput()
+                            promptInput = ""
+                            viewModel.generateResponseForCurrentSession(trimmed)
+                        }
+                    },
+                    enabled = !isBusy && promptInput.isNotBlank(),
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Text("Go", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+
+    if (showSessionSheet) {
+        ModalBottomSheet(onDismissRequest = { showSessionSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Active Session",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Messages in current thread: ${messages.size}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(16.dp))
             }
         }
     }
