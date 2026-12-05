@@ -183,6 +183,45 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private suspend fun tryHandleDirectDeviceCommand(prompt: String): String? {
+        val normalized = prompt.trim().lowercase(Locale.getDefault())
+
+        return when {
+            normalized in listOf("wifi status", "network status", "connectivity status", "bluetooth status") -> {
+                ConnectivityController.getStatusSummary(appContext)
+            }
+            normalized.contains("wifi scan") && (normalized.contains("off") || normalized.contains("disable")) -> {
+                val res = ConnectivityController.setWifiScanAlwaysEnabled(appContext, false)
+                "Wi-Fi background scanning is now ${res.actualState} (via ${res.methodUsed})."
+            }
+            normalized.contains("wifi scan") && (normalized.contains("on") || normalized.contains("enable")) -> {
+                val res = ConnectivityController.setWifiScanAlwaysEnabled(appContext, true)
+                "Wi-Fi background scanning is now ${res.actualState} (via ${res.methodUsed})."
+            }
+            normalized in listOf("turn on wifi", "enable wifi", "wifi on") -> {
+                val res = ConnectivityController.setWifiEnabled(appContext, true)
+                if (res.verified) "Wi-Fi is now ON (via ${res.methodUsed})."
+                else "Wi-Fi is still ${res.actualState}; opened Internet panel for confirmation."
+            }
+            normalized in listOf("turn off wifi", "disable wifi", "wifi off") -> {
+                val res = ConnectivityController.setWifiEnabled(appContext, false)
+                if (res.verified) "Wi-Fi is now OFF (via ${res.methodUsed})."
+                else "Wi-Fi is still ${res.actualState}; opened Internet panel for confirmation."
+            }
+            normalized in listOf("turn on bluetooth", "enable bluetooth", "bluetooth on") -> {
+                val res = ConnectivityController.setBluetoothEnabled(appContext, true)
+                if (res.verified) "Bluetooth is now ON (via ${res.methodUsed})."
+                else "Bluetooth is still ${res.actualState}; opened Bluetooth settings."
+            }
+            normalized in listOf("turn off bluetooth", "disable bluetooth", "bluetooth off") -> {
+                val res = ConnectivityController.setBluetoothEnabled(appContext, false)
+                if (res.verified) "Bluetooth is now OFF (via ${res.methodUsed})."
+                else "Bluetooth is still ${res.actualState}; opened Bluetooth settings."
+            }
+            else -> null
+        }
+    }
+
     fun generateResponseForCurrentSession(prompt: String) {
         val sessionId = currentSessionId ?: return
 
@@ -191,12 +230,20 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
                 // 1. Persist user message to Room DB
                 chatDao.insertMessage(ChatMessageEntity(sessionId = sessionId, sender = "User", text = prompt))
 
+                // 2. Execute direct connectivity commands without model latency when matched
+                val directReply = tryHandleDirectDeviceCommand(prompt)
+                if (directReply != null) {
+                    chatDao.insertMessage(ChatMessageEntity(sessionId = sessionId, sender = "Muse", text = directReply))
+                    _uiState.value = AgentUiState.Success(directReply)
+                    return@launch
+                }
+
                 _uiState.value = AgentUiState.Generating
 
-                // 2. Execute agent loop
+                // 3. Execute agent loop
                 val result = agentManager.promptAgent(prompt) { _ -> }
 
-                // 3. Persist agent response/result to Room DB
+                // 4. Persist agent response/result to Room DB
                 chatDao.insertMessage(ChatMessageEntity(sessionId = sessionId, sender = "Muse", text = result))
                 _uiState.value = AgentUiState.Success(result)
             } catch (e: Throwable) {
