@@ -13,12 +13,18 @@ class AgentAccessibilityService : AccessibilityService() {
 
     companion object {
         const val TAG = "AgentAccessibility"
+
+        @Volatile
         var instance: AgentAccessibilityService? = null
+            private set
+
+        fun isConnected(): Boolean = instance != null
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        MessengerAutomationController.activeService = this
         Log.i(TAG, "AgentAccessibilityService bound and active.")
     }
 
@@ -26,8 +32,13 @@ class AgentAccessibilityService : AccessibilityService() {
     override fun onInterrupt() {}
 
     override fun onDestroy() {
+        if (MessengerAutomationController.activeService === this) {
+            MessengerAutomationController.activeService = null
+        }
+        if (instance === this) {
+            instance = null
+        }
         super.onDestroy()
-        instance = null
     }
 
     // ==========================================
@@ -117,7 +128,14 @@ class AgentAccessibilityService : AccessibilityService() {
         }, null)
     }
 
-    fun swipeGesture(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long = 300, callback: ((Boolean) -> Unit)? = null) {
+    fun swipeGesture(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long = 300,
+        callback: ((Boolean) -> Unit)? = null
+    ) {
         val path = Path().apply { moveTo(startX, startY); lineTo(endX, endY) }
         val stroke = GestureDescription.StrokeDescription(path, 0, durationMs)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
