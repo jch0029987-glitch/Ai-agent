@@ -48,8 +48,10 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
     var currentSessionId by mutableStateOf<String?>(null)
         private set
 
-    // Live state tracking whether the embedded Ktor server is active on port 8080
     var isServerRunning by mutableStateOf(false)
+        private set
+
+    var pendingMessageAction by mutableStateOf<PendingMessageAction?>(null)
         private set
 
     private var messagesJob: Job? = null
@@ -58,10 +60,8 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
         get() = sessions.find { it.id == currentSessionId }
 
     init {
-        // Start background polling to monitor Ktor server health / port availability
         startServerHealthPoll()
 
-        // Collect session threads reactively from Room
         viewModelScope.launch {
             chatDao.getAllSessions().collectLatest { sessionEntities ->
                 if (sessionEntities.isEmpty()) {
@@ -89,7 +89,7 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             while (true) {
                 isServerRunning = checkLocalPort(8080)
-                delay(3000) // Poll every 3 seconds
+                delay(3000)
             }
         }
     }
@@ -102,10 +102,6 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /**
-     * Dumps error logs and stack traces directly to internal app storage
-     * so they can be viewed securely in the ErrorLogViewerDialog.
-     */
     fun dumpErrorToStorage(tag: String, throwable: Throwable) {
         try {
             val logFile = File(appContext.filesDir, "agent_error_log.txt")
@@ -192,34 +188,112 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
             }
             normalized.contains("wifi scan") && (normalized.contains("off") || normalized.contains("disable")) -> {
                 val res = ConnectivityController.setWifiScanAlwaysEnabled(appContext, false)
-                "Wi-Fi background scanning is now ${res.actualState} (via ${res.methodUsed})."
+                if (res.verified) "Wi-Fi background scanning is now off."
+                else "Couldn't change Wi-Fi background scanning; it is still ${res.actualState.lowercase()}."
             }
             normalized.contains("wifi scan") && (normalized.contains("on") || normalized.contains("enable")) -> {
                 val res = ConnectivityController.setWifiScanAlwaysEnabled(appContext, true)
-                "Wi-Fi background scanning is now ${res.actualState} (via ${res.methodUsed})."
+                if (res.verified) "Wi-Fi background scanning is now on."
+                else "Couldn't change Wi-Fi background scanning; it is still ${res.actualState.lowercase()}."
             }
             normalized in listOf("turn on wifi", "enable wifi", "wifi on") -> {
                 val res = ConnectivityController.setWifiEnabled(appContext, true)
-                if (res.verified) "Wi-Fi is now ON (via ${res.methodUsed})."
-                else "Wi-Fi is still ${res.actualState}; opened Internet panel for confirmation."
+                if (res.verified) "Wi-Fi is now on."
+                else "Couldn't turn Wi-Fi on automatically; opened the Internet panel."
             }
             normalized in listOf("turn off wifi", "disable wifi", "wifi off") -> {
                 val res = ConnectivityController.setWifiEnabled(appContext, false)
-                if (res.verified) "Wi-Fi is now OFF (via ${res.methodUsed})."
-                else "Wi-Fi is still ${res.actualState}; opened Internet panel for confirmation."
+                if (res.verified) "Wi-Fi is now off."
+                else "Couldn't turn Wi-Fi off automatically; opened the Internet panel."
             }
             normalized in listOf("turn on bluetooth", "enable bluetooth", "bluetooth on") -> {
                 val res = ConnectivityController.setBluetoothEnabled(appContext, true)
-                if (res.verified) "Bluetooth is now ON (via ${res.methodUsed})."
-                else "Bluetooth is still ${res.actualState}; opened Bluetooth settings."
+                if (res.verified) "Bluetooth is now on."
+                else "Couldn't turn Bluetooth on automatically; opened Bluetooth settings."
             }
             normalized in listOf("turn off bluetooth", "disable bluetooth", "bluetooth off") -> {
                 val res = ConnectivityController.setBluetoothEnabled(appContext, false)
-                if (res.verified) "Bluetooth is now OFF (via ${res.methodUsed})."
-                else "Bluetooth is still ${res.actualState}; opened Bluetooth settings."
+                if (res.verified) "Bluetooth is now off."
+                else "Couldn't turn Bluetooth off automatically; opened Bluetooth settings."
             }
             else -> null
         }
+    }
+
+    private suspend fun executePendingMessage(pending: PendingMessageAction): String {
+        pendingMessageAction = null
+        return MessengerAutomationController.typeAndOptionallySend(
+            context = appContext,
+            text = pending.text,
+            autoSend = true,
+            packageName = pending.packageName
+        ).message
+    }
+
+    private suspend fun tryHandleMessagingCommand(prompt: String): String? {
+        val trimmed = prompt.trim()
+        val normalized = trimmed.lowercase(Locale.getDefault())
+
+        val pending = pendingMessageAction
+        if (pending != null) {
+            if (normalized in listOf("send it", "send", "confirm send", "yes send it", "go ahead and send")) {
+                return executePendingMessage(pending)
+            }
+            if (normalized in listOf("cancel message", "cancel send", "don't send it", "do not send it", "abort send")) {
+                pendingMessageAction = null
+                return "Cancelled pending message."
+            }
+        }
+
+        val regex = Regex(
+            """^(?:text|message|msg)\s+(.+?)\s+(?:on\s+(messenger|facebook messenger|whatsapp|telegram|signal|messages|sms|rcs)\s+)?(?:saying|that|:)\s+(.+)$""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        )
+        val match = regex.find(trimmed)
+        if (match != null) {
+            val rawTarget = match.groupValues[1].trim()
+            val appName = match.groupValues[2].trim().ifEmpty { null }
+            val body = match.groupValues[3].trim()
+            val autoSendNow = normalized.endsWith(" and send it") || normalized.endsWith(", send it")
+            val cleanBody = body
+                .removeSuffix(" and send it")
+                .removeSuffix(", send it")
+                .trim()
+
+            val resolvedApp = appName ?: when {
+                rawTarget.equals("messenger", true) || rawTarget.equals("fb", true) -> "messenger"
+                rawTarget.equals("whatsapp", true) || rawTarget.equals("wa", true) -> "whatsapp"
+                rawTarget.equals("telegram", true) || rawTarget.equals("tg", true) -> "telegram"
+                else -> "messages"
+            }
+
+            val pkg = MessengerAutomationController.resolvePackageForName(resolvedApp)
+            val action = PendingMessageAction(
+                channel = if (pkg == MessengerAutomationController.PACKAGE_MESSENGER) {
+                    MessageChannel.MESSENGER
+                } else {
+                    MessageChannel.APP_UI
+                },
+                recipient = rawTarget,
+                text = cleanBody,
+                packageName = pkg
+            )
+
+            return if (autoSendNow) {
+                executePendingMessage(action)
+            } else {
+                pendingMessageAction = action
+                val res = MessengerAutomationController.typeAndOptionallySend(
+                    context = appContext,
+                    text = cleanBody,
+                    autoSend = false,
+                    packageName = pkg
+                )
+                "${res.message} Say \"send it\" to send."
+            }
+        }
+
+        return null
     }
 
     fun generateResponseForCurrentSession(prompt: String) {
@@ -227,11 +301,9 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             try {
-                // 1. Persist user message to Room DB
                 chatDao.insertMessage(ChatMessageEntity(sessionId = sessionId, sender = "User", text = prompt))
 
-                // 2. Execute direct connectivity commands without model latency when matched
-                val directReply = tryHandleDirectDeviceCommand(prompt)
+                val directReply = tryHandleDirectDeviceCommand(prompt) ?: tryHandleMessagingCommand(prompt)
                 if (directReply != null) {
                     chatDao.insertMessage(ChatMessageEntity(sessionId = sessionId, sender = "Muse", text = directReply))
                     _uiState.value = AgentUiState.Success(directReply)
@@ -240,14 +312,11 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
 
                 _uiState.value = AgentUiState.Generating
 
-                // 3. Execute agent loop
                 val result = agentManager.promptAgent(prompt) { _ -> }
 
-                // 4. Persist agent response/result to Room DB
                 chatDao.insertMessage(ChatMessageEntity(sessionId = sessionId, sender = "Muse", text = result))
                 _uiState.value = AgentUiState.Success(result)
             } catch (e: Throwable) {
-                // Catch native errors, JNI issues, or coroutine exceptions and write them securely
                 dumpErrorToStorage("generateResponseForCurrentSession", e)
 
                 val errorMsg = e.localizedMessage ?: "Native execution error"
