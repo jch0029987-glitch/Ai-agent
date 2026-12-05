@@ -11,7 +11,12 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import rikka.shizuku.Shizuku
+import java.io.BufferedReader
+import java.io.InputStreamReader
 
 data class ConnectivityActionResult(
     val feature: String,
@@ -29,6 +34,41 @@ object ConnectivityController {
             context,
             Manifest.permission.WRITE_SECURE_SETTINGS
         ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun isShizukuReady(): Boolean {
+        return try {
+            Shizuku.pingBinder() &&
+                Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private suspend fun runShizukuShell(command: String): String = withContext(Dispatchers.IO) {
+        if (!isShizukuReady()) return@withContext ""
+        return@withContext try {
+            val processMethod = Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                Array<String>::class.java,
+                Array<String>::class.java,
+                String::class.java
+            )
+            processMethod.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val process = processMethod.invoke(
+                null,
+                arrayOf("sh", "-c", command),
+                null,
+                null
+            ) as? Process ?: return@withContext ""
+
+            val output = BufferedReader(InputStreamReader(process.inputStream)).use { it.readText() }
+            process.waitFor()
+            output.trim()
+        } catch (_: Throwable) {
+            ""
+        }
     }
 
     fun getStatusSummary(context: Context): String {
@@ -59,14 +99,12 @@ object ConnectivityController {
             appendLine("Wi-Fi Radio: ${if (wifiEnabled) "ON" else "OFF"}")
             appendLine("Wi-Fi Background Scan Always: ${if (wifiScanAlways) "ON" else "OFF"}")
             appendLine("Bluetooth Radio: ${if (btEnabled) "ON" else "OFF"}")
+            appendLine("Shizuku Ready: ${if (isShizukuReady()) "YES" else "NO"}")
             append("WRITE_SECURE_SETTINGS: ${if (hasWriteSecureSettings(context)) "GRANTED" else "MISSING"}")
         }
     }
 
-    /**
-     * Toggles Wi-Fi background scanning directly via WRITE_SECURE_SETTINGS.
-     */
-    fun setWifiScanAlwaysEnabled(context: Context, enabled: Boolean): ConnectivityActionResult {
+    suspend fun setWifiScanAlwaysEnabled(context: Context, enabled: Boolean): ConnectivityActionResult {
         val targetInt = if (enabled) 1 else 0
         var method = "Settings.Global"
 
@@ -74,9 +112,9 @@ object ConnectivityController {
             Settings.Global.putInt(context.contentResolver, "wifi_scan_always_enabled", targetInt)
         }.getOrDefault(false)
 
-        if (!wroteDirect && ShizukuBridge.isReady()) {
+        if (!wroteDirect && isShizukuReady()) {
             method = "Shizuku settings put global"
-            ShizukuBridge.runShellCommand("settings put global wifi_scan_always_enabled $targetInt")
+            runShizukuShell("settings put global wifi_scan_always_enabled $targetInt")
         }
 
         val actualInt = runCatching {
@@ -96,13 +134,6 @@ object ConnectivityController {
         )
     }
 
-    /**
-     * Enables or disables Wi-Fi using:
-     * 1. Legacy WifiManager API (pre-Q / privileged)
-     * 2. Shizuku `cmd wifi set-wifi-enabled`
-     * 3. WRITE_SECURE_SETTINGS `Settings.Global.WIFI_ON`
-     * 4. Internet Settings Panel fallback
-     */
     suspend fun setWifiEnabled(
         context: Context,
         enabled: Boolean,
@@ -125,10 +156,10 @@ object ConnectivityController {
         @Suppress("DEPRECATION")
         val legacyAccepted = runCatching { wifiManager.setWifiEnabled(enabled) }.getOrDefault(false)
 
-        if (!legacyAccepted && ShizukuBridge.isReady()) {
+        if (!legacyAccepted && isShizukuReady()) {
             method = "Shizuku cmd wifi"
             val arg = if (enabled) "enabled" else "disabled"
-            ShizukuBridge.runShellCommand("cmd wifi set-wifi-enabled $arg")
+            runShizukuShell("cmd wifi set-wifi-enabled $arg")
         }
 
         if (hasWriteSecureSettings(context)) {
@@ -140,7 +171,6 @@ object ConnectivityController {
             }
         }
 
-        // Wait briefly for radio state transition and verify
         delay(900)
         val actual = wifiManager.isWifiEnabled
         if (actual == enabled) {
@@ -153,10 +183,7 @@ object ConnectivityController {
             )
         }
 
-        var fallbackOpened = false
-        if (openPanelOnFallback) {
-            fallbackOpened = openInternetPanel(context)
-        }
+        val fallbackOpened = if (openPanelOnFallback) openInternetPanel(context) else false
 
         return ConnectivityActionResult(
             feature = "wifi",
@@ -168,13 +195,6 @@ object ConnectivityController {
         )
     }
 
-    /**
-     * Enables or disables Bluetooth using:
-     * 1. Shizuku `cmd bluetooth_manager enable/disable`
-     * 2. BluetoothAdapter.enable()/disable() (when permitted)
-     * 3. WRITE_SECURE_SETTINGS `Settings.Global.BLUETOOTH_ON`
-     * 4. Bluetooth Settings screen fallback
-     */
     suspend fun setBluetoothEnabled(
         context: Context,
         enabled: Boolean,
@@ -196,10 +216,10 @@ object ConnectivityController {
 
         var method = "BluetoothAdapter"
 
-        if (ShizukuBridge.isReady()) {
+        if (isShizukuReady()) {
             method = "Shizuku cmd bluetooth_manager"
             val cmd = if (enabled) "enable" else "disable"
-            ShizukuBridge.runShellCommand("cmd bluetooth_manager $cmd")
+            runShizukuShell("cmd bluetooth_manager $cmd")
         } else {
             @Suppress("DEPRECATION")
             runCatching {
@@ -225,10 +245,7 @@ object ConnectivityController {
             )
         }
 
-        var fallbackOpened = false
-        if (openSettingsOnFallback) {
-            fallbackOpened = openBluetoothSettings(context)
-        }
+        val fallbackOpened = if (openSettingsOnFallback) openBluetoothSettings(context) else false
 
         return ConnectivityActionResult(
             feature = "bluetooth",
